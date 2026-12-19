@@ -135,6 +135,7 @@ class ActivityManager {
   // Whether to trigger a render after the current loop()
   // This variable must only be set by the main loop, to avoid race conditions
   std::atomic<bool> requestedUpdate{false};
+  std::atomic<bool> statusBarUpdateOnly{false};
   // A popped full-screen child leaves its pixels in the framebuffer until the
   // restored activity renders. Partial-screen overlays must not preserve that
   // stale child as their backdrop.
@@ -239,6 +240,9 @@ class ActivityManager {
   // If immediate is true, the update will be triggered immediately.
   // Otherwise, it will be deferred until the end of the current loop iteration.
   void requestUpdate(bool immediate = false);
+  // Request a lightweight status-bar-only refresh (e.g. battery-% change);
+  // falls back to a full render() when the active activity cannot update in place.
+  void requestStatusBarUpdate();
 
   // Main-loop only, without RenderLock: restore the reader pixels covered by
   // a dismissed popup inside a partial-screen overlay.

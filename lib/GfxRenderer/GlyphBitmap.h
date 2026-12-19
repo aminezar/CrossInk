@@ -177,4 +177,96 @@ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plan
   }
 }
 
+// Single-pass overlay gray rasterizer. Decodes each 2bpp glyph pixel once and
+// updates both MSB (`msbBuffer`) and optional LSB (`lsbBuffer`) masks.
+// When `lsbBuffer == nullptr`, runs in single-tone mode where only light-gray
+// pixels (mapped ink == 1) are written to `msbBuffer`, matching `msb & ~lsb`.
+inline void drawGrayPair(const uint8_t* bitmap, int width, int height, bool twoBit, bool state, const Target& msbTarget,
+                         uint8_t* lsbBuffer, Clip clip, uint8_t darkness = 0) {
+  uint8_t msbLevels = 0x02;
+  uint8_t lsbLevels = 0x02;
+  uint8_t clearLevels = state ? 0xff : 0;
+  if (twoBit) {
+    clearLevels = 0;
+    msbLevels = lsbBuffer ? 0x06 : 0x02;  // two-tone: ink 1|2; single-tone: ink 1 only
+    lsbLevels = lsbBuffer ? 0x04 : 0x00;  // ink 2 only when LSB plane is active
+    if (darkness != 0) {
+      const uint8_t origMsb = msbLevels;
+      const uint8_t origLsb = lsbLevels;
+      msbLevels = lsbLevels = 0;
+      for (uint8_t ink = 1; ink <= 3; ++ink) {
+        const uint8_t mapped = textDarkness::coverage(ink, darkness);
+        if (origMsb & (1u << mapped)) msbLevels |= 1u << ink;
+        if (origLsb & (1u << mapped)) lsbLevels |= 1u << ink;
+      }
+    }
+    if (msbLevels == 0 && lsbLevels == 0) return;
+  }
+
+  clip.left = std::max(clip.left, 0);
+  clip.top = std::max(clip.top, 0);
+  clip.right = std::min(clip.right, width);
+  clip.bottom = std::min(clip.bottom, height);
+  clipToRect(msbTarget.frame, 0, msbTarget.originY, msbTarget.width, msbTarget.originY + msbTarget.rows, clip);
+  if (clip.left >= clip.right || clip.top >= clip.bottom) return;
+
+  const Frame& frame = msbTarget.frame;
+  const int strideBits = msbTarget.stride * 8;
+  const int stepX = frame.dxY * strideBits + frame.dxX;
+  const int stepY = frame.dyY * strideBits + frame.dyX;
+  int rowBit = (frame.y - msbTarget.originY) * strideBits + frame.x + clip.left * stepX + clip.top * stepY;
+
+  const auto paintPair = [&](int destination, uint8_t ink) {
+    const uint8_t bit = static_cast<uint8_t>(1u << ink);
+    if ((msbLevels | lsbLevels) & bit) {
+      const uint8_t mask = static_cast<uint8_t>(0x80u >> (destination & 7));
+      const int byteIdx = destination >> 3;
+      const bool clear = (clearLevels & bit) != 0;
+      if (msbLevels & bit) {
+        if (clear)
+          msbTarget.buffer[byteIdx] &= static_cast<uint8_t>(~mask);
+        else
+          msbTarget.buffer[byteIdx] |= mask;
+      }
+      if (lsbBuffer && (lsbLevels & bit)) {
+        if (clear)
+          lsbBuffer[byteIdx] &= static_cast<uint8_t>(~mask);
+        else
+          lsbBuffer[byteIdx] |= mask;
+      }
+    }
+  };
+
+  for (int y = clip.top; y < clip.bottom; ++y, rowBit += stepY) {
+    int source = y * width + clip.left;
+    int destination = rowBit;
+    int remaining = clip.right - clip.left;
+    if (twoBit) {
+      while (remaining && (source & 3)) {
+        paintPair(destination, (bitmap[source >> 2] >> (6 - (source & 3) * 2)) & 3);
+        ++source;
+        destination += stepX;
+        --remaining;
+      }
+      while (remaining >= 4) {
+        const uint8_t packed = bitmap[source >> 2];
+        paintPair(destination, packed >> 6);
+        paintPair(destination + stepX, (packed >> 4) & 3);
+        paintPair(destination + 2 * stepX, (packed >> 2) & 3);
+        paintPair(destination + 3 * stepX, packed & 3);
+        source += 4;
+        destination += 4 * stepX;
+        remaining -= 4;
+      }
+    }
+    while (remaining--) {
+      const uint8_t ink = twoBit ? ((bitmap[source >> 2] >> (6 - (source & 3) * 2)) & 3)
+                                 : ((bitmap[source >> 3] >> (7 - (source & 7))) & 1);
+      paintPair(destination, ink);
+      ++source;
+      destination += stepX;
+    }
+  }
+}
+
 }  // namespace glyphBitmap

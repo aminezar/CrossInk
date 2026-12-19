@@ -2230,7 +2230,7 @@ void loop() {
   // Refresh the battery icon when USB is plugged or unplugged.
   // Placed after sleep guards so we never queue a render that won't be processed.
   if (gpio.wasUsbStateChanged()) {
-    activityManager.requestUpdate();
+    activityManager.requestStatusBarUpdate();
   }
 
   // While on external power the percent climbs with no user interaction to
@@ -2249,7 +2249,7 @@ void loop() {
       lastBatteryPollTime = millis();
       const uint16_t percent = powerManager.getBatteryPercentage();
       if (lastBatteryPercent != 0xFFFF && percent != lastBatteryPercent) {
-        activityManager.requestUpdate();
+        activityManager.requestStatusBarUpdate();
       }
       lastBatteryPercent = percent;
 #if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
@@ -2324,7 +2324,14 @@ void loop() {
     if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
-      waitForInput(50);
+      uint32_t idlePollMs = 50;
+#if FREEINK_DEVICE_EEGO_A4
+      // EEGO A4's GSLX680 touchscreen has no INT wire, so taps are detected
+      // only when loop() polls I2C. Cap reader idle sleep so page-turn taps
+      // stay responsive while still keeping CPU power saving enabled.
+      if (activityManager.isReaderActivity()) idlePollMs = 15;
+#endif
+      waitForInput(idlePollMs);
     } else {
       // Short delay to prevent tight loop while still being responsive
       waitForInput(inputPollDelayMs);

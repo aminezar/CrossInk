@@ -30,6 +30,36 @@ bool retainedGrayscaleOverlayIfSupported(Display& display, uint16_t x, uint16_t 
   }
   return false;
 }
+
+template <typename Display>
+void preparePowerOnIfSupported(Display& display) {
+  if constexpr (requires { display.preparePowerOn(); }) display.preparePowerOn();
+}
+
+template <typename Display>
+void setRefreshIdleHookIfSupported(Display& display, void (*hook)(void*), void* ctx) {
+  if constexpr (requires { display.setRefreshIdleHook(hook, ctx); }) display.setRefreshIdleHook(hook, ctx);
+}
+
+template <typename Display>
+bool isRefreshBusyIfSupported(const Display& display) {
+  if constexpr (requires { display.isRefreshBusy(); }) return display.isRefreshBusy();
+  return false;
+}
+
+template <typename Display>
+bool canUpdateGrayscaleWindowIfSupported(const Display& display) {
+  if constexpr (requires { display.canUpdateGrayscaleWindow(); }) return display.canUpdateGrayscaleWindow();
+  return false;
+}
+
+template <typename Display>
+bool displayGrayscaleWindowIfSupported(Display& display, uint16_t x, uint16_t y, uint16_t width, uint16_t height) {
+  if constexpr (requires { display.displayGrayscaleWindow(x, y, width, height); }) {
+    return display.displayGrayscaleWindow(x, y, width, height);
+  }
+  return false;
+}
 }  // namespace
 
 // Global HalDisplay instance
@@ -190,6 +220,51 @@ void HalDisplay::setReaderRefresh(bool reading) {
 
 void HalDisplay::setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
 
+void HalDisplay::preparePowerOn() {
+#ifndef SIMULATOR
+  HalSpiBus::Lock spiLock;
+  preparePowerOnIfSupported(einkDisplay);
+#endif
+}
+
+void HalDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {
+#ifndef SIMULATOR
+  setRefreshIdleHookIfSupported(einkDisplay, hook, ctx);
+#else
+  (void)hook;
+  (void)ctx;
+#endif
+}
+
+bool HalDisplay::isRefreshBusy() const {
+#ifndef SIMULATOR
+  return isRefreshBusyIfSupported(einkDisplay);
+#else
+  return false;
+#endif
+}
+
+bool HalDisplay::canUpdateGrayscaleWindow() const {
+#ifndef SIMULATOR
+  return canUpdateGrayscaleWindowIfSupported(einkDisplay);
+#else
+  return false;
+#endif
+}
+
+bool HalDisplay::displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height) {
+#ifndef SIMULATOR
+  HalSpiBus::Lock spiLock;
+  return displayGrayscaleWindowIfSupported(einkDisplay, x, y, width, height);
+#else
+  (void)x;
+  (void)y;
+  (void)width;
+  (void)height;
+  return false;
+#endif
+}
+
 bool HalDisplay::displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height,
                                                  bool restore) {
   HalSpiBus::Lock spiLock;
@@ -251,6 +326,13 @@ void HalDisplay::writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* rows, ui
 }
 
 bool HalDisplay::shouldSkipImageBlanking() const {
+  // Combined grayscale drivers (e.g. EEGO A4 Gray3) stage the B/W base and
+  // gray planes into one transition waveform, so legacy white-box blanking is
+  // redundant and adds an unnecessary flash.
+  const auto overlayCaps = grayscaleCapabilities(GrayscaleMode::Overlay);
+  if (overlayCaps.supported() && overlayCaps.base == GrayscaleBase::Combined) {
+    return true;
+  }
   // CrossInk's extra white-image pass is redundant on UC8179. Its driver
   // always supports async display; the existing query also excludes inverted
   // output, a pending inversion transition, and an uninitialized driver.

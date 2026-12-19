@@ -44,6 +44,11 @@ class Activity {
 
   virtual void render(RenderLock&&) {}
 
+  // Optional flash-free status-bar-only refresh (e.g. battery-% or USB icon
+  // update via displayGrayscaleWindow). Called on the render task with
+  // RenderLock held; return false to fall back to a full render().
+  virtual bool tryRefreshStatusBar() { return false; }
+
   // Let activities that need more than a framebuffer refresh prepare a full redraw.
   virtual bool prepareManualRefresh() { return false; }
 

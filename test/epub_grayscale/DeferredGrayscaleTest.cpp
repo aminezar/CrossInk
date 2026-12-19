@@ -162,3 +162,63 @@ TEST_F(DeferredGrayscaleTest, CombinedCleanupTurnsAndMissingPsramKeepExistingFal
   EXPECT_TRUE(renderer.events.empty());
   EXPECT_EQ(cadence, 5);
 }
+
+TEST_F(DeferredGrayscaleTest, SinglePassGrayPairAndSingleToneSkipExtraTraversal) {
+  struct GrayPairRenderer : GfxRenderer {
+    using GfxRenderer::GfxRenderer;
+    uint8_t* pairLsb = nullptr;
+    bool pairActive = false;
+    void beginGrayPairTarget(uint8_t* low, uint8_t* high, int y, int count) {
+      beginStripTarget(high, y, count);
+      pairLsb = low;
+      pairActive = true;
+    }
+    void endGrayPairTarget() {
+      pairActive = false;
+      pairLsb = nullptr;
+      endStripTarget();
+    }
+    void clearScreen(uint8_t c = 0xff) {
+      GfxRenderer::clearScreen(c);
+      if (pairActive && pairLsb) memset(pairLsb, c, size_t(stride) * getWriteRows());
+    }
+  };
+
+  GrayPairRenderer renderer(800, 480);
+  renderer.deferredSupported = false;
+  renderer.combinedBase = true;
+  ReaderUtils::DeferredGrayscalePlanes planes;
+  int cadence = 5;
+
+  // Dual-plane single-pass traversal populates both LSB and MSB in one render().
+  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(
+      renderer, cadence, planes,
+      [&] {
+        EXPECT_TRUE(renderer.pairActive);
+        EXPECT_NE(renderer.pairLsb, nullptr);
+        renderer.events.push_back("render-pair");
+        memset(renderer.getWriteTarget(), 0xA9, 48000);
+        memset(renderer.pairLsb, 0x35, 48000);
+        return true;
+      },
+      /*singleToneTextAA=*/false));
+  EXPECT_EQ(renderer.events, (std::vector<std::string>{"combined-base", "render-pair", "copy", "gray", "cleanup"}));
+  EXPECT_EQ(renderer.lsb, std::vector<uint8_t>(48000, 0x35));
+  EXPECT_EQ(renderer.msb, std::vector<uint8_t>(48000, 0xA9));
+
+  // Single-tone traversal zeroes LSB and passes nullptr for pairLsb.
+  renderer.events.clear();
+  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(
+      renderer, cadence, planes,
+      [&] {
+        EXPECT_TRUE(renderer.pairActive);
+        EXPECT_EQ(renderer.pairLsb, nullptr);
+        renderer.events.push_back("render-single");
+        memset(renderer.getWriteTarget(), 0x5C, 48000);
+        return true;
+      },
+      /*singleToneTextAA=*/true));
+  EXPECT_EQ(renderer.events, (std::vector<std::string>{"combined-base", "render-single", "copy", "gray", "cleanup"}));
+  EXPECT_EQ(renderer.lsb, std::vector<uint8_t>(48000, 0x00));
+  EXPECT_EQ(renderer.msb, std::vector<uint8_t>(48000, 0x5C));
+}

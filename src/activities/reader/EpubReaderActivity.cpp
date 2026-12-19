@@ -3188,6 +3188,112 @@ void EpubReaderActivity::idlePrewarmTtf(const int fontId, FontCacheManager& mana
 }
 #endif
 
+void EpubReaderActivity::runRefreshIdleWork(const int renderFontId) {
+  // Runs inside Uc8279cA4Driver::refresh() while the Gray3 waveform drives the
+  // panel (~550 ms). Must never touch the display bus or write the framebuffer.
+  const unsigned long started = millis();
+  const bool trackBusy = renderer.isRefreshBusy();
+  constexpr unsigned long MAX_BUSY_SLICE_MS = 450;
+  constexpr unsigned long FALLBACK_SLICE_MS = 150;
+  const auto stopNow = [&]() {
+    if (mappedInput.hasPendingActivity()) return true;
+#ifndef SIMULATOR
+    if (InputWake::hasPendingEdge() || InputWake::hasPendingButtons()) return true;
+#endif
+    const unsigned long elapsed = millis() - started;
+    if (trackBusy) return !renderer.isRefreshBusy() || elapsed >= MAX_BUSY_SLICE_MS;
+    return elapsed >= FALLBACK_SLICE_MS;
+  };
+  if (stopNow()) return;
+
+#if CROSSINK_SCALABLE_FONTS
+  if (section && !section->isBuilding() && !activeFootnotePreview && !automaticPageTurnActive &&
+      section->currentPage + 1 < section->pageCount) {
+    if (auto* manager = renderer.getFontCacheManager(); manager && manager->isScalableFont(renderFontId)) {
+      const auto heap = MemoryBudget::snapshot();
+      if (MemoryBudget::hasHeap(heap, IDLE_SD_FONT_PREWARM_MIN_FREE, IDLE_SD_FONT_PREWARM_MIN_MAX_ALLOC)) {
+        // Prepare next page's TTF glyphs during the panel refresh window.
+        if (idleTtfSection != section.get() || idleTtfSpine != currentSpineIndex ||
+            idleTtfVisiblePage != section->currentPage || idleTtfFont != renderFontId) {
+          idleTtfSection = section.get();
+          idleTtfSpine = currentSpineIndex;
+          idleTtfVisiblePage = section->currentPage;
+          idleTtfFont = renderFontId;
+          idleTtfOffset = 1;
+          idleTtfJob.reset();
+        }
+        struct HookCtx {
+          const decltype(stopNow)* stop;
+        } ctx{&stopNow};
+        const auto shouldStop = [](void* raw) { return (*static_cast<const HookCtx*>(raw)->stop)(); };
+        while (!stopNow() && idleTtfOffset <= 5 && idleTtfVisiblePage + idleTtfOffset < section->pageCount) {
+          if (idleTtfJob.count == 0) {
+            auto nextPage = section->loadPage(idleTtfVisiblePage + idleTtfOffset);
+            if (!nextPage) break;
+            HalScalableFont::IdlePrewarmScope admission;
+            auto scope = manager->createPrewarmScope(FontCacheManager::PreparationPolicy::IdleScalable);
+            if (!nextPage->renderText(renderer, renderFontId, 0, 0, true, shouldStop, &ctx)) break;
+            scope.endScanForIdle(idleTtfJob);
+          }
+          const auto res = manager->prewarmIdleSlice(idleTtfJob, shouldStop, &ctx, 16, shouldStop);
+          if (res == FontCacheManager::IdleResult::Complete) {
+            ++idleTtfOffset;
+            idleTtfJob.reset();
+          } else {
+            if (res == FontCacheManager::IdleResult::Failed) idleTtfJob.reset();
+            break;
+          }
+        }
+      }
+    }
+  }
+#else
+  (void)renderFontId;
+#endif
+
+  // If the current section is still paginating and PSRAM is available, advance
+  // pagination slices while BUSY is asserted, forbidding FrameBufferLoan so the
+  // live framebuffer stays intact throughout the refresh.
+  if (!stopNow() && psramHeapAvailable() && sectionBuildWantsTick() && !backgroundBuildPausedForLowMemory &&
+      !backgroundBuildYieldForInput.load(std::memory_order_relaxed) &&
+      (section->isPartial() || section->activeBuildHasCaughtReadablePages()) && backgroundSectionBuildHasHeap()) {
+    GfxRenderer::ForbidFrameBufferLoan noLoan(renderer);
+    while (!stopNow() && sectionBuildWantsTick() && backgroundSectionBuildHasHeap()) {
+      if (!section->buildSomeMore(1)) break;
+    }
+  }
+}
+
+bool EpubReaderActivity::tryRefreshStatusBar() {
+  if (!epub || !section || !statusBarVisible || activeFootnotePreview || automaticPageTurnActive ||
+      quickActionsPopup.isActive() || pageBufferStale.load(std::memory_order_relaxed) || !renderer.hasFrameBuffer() ||
+      !renderer.canUpdateGrayscaleWindow()) {
+    return false;
+  }
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  const int topH = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top, renderer);
+  const int bottomH = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom, renderer);
+  if (topH <= 0 && bottomH <= 0) return true;
+
+  int marginTop, marginRight, marginBottom, marginLeft;
+  renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+  const int topY = std::clamp(UITheme::getTopStatusBarY(renderer), 0, screenH);
+  const int clampedTopH = std::min(topH, screenH - topY);
+  const int bottomY = std::clamp(screenH - marginBottom - bottomH, 0, screenH);
+  const int clampedBottomH = std::min(bottomH, screenH - bottomY);
+
+  renderer.setRenderMode(GfxRenderer::BW);
+  if (clampedTopH > 0) renderer.fillRect(0, topY, screenW, clampedTopH, false);
+  if (clampedBottomH > 0) renderer.fillRect(0, bottomY, screenW, clampedBottomH, false);
+  renderStatusBar();
+
+  bool ok = true;
+  if (clampedTopH > 0) ok = renderer.displayGrayscaleWindow(0, topY, screenW, clampedTopH) && ok;
+  if (clampedBottomH > 0) ok = renderer.displayGrayscaleWindow(0, bottomY, screenW, clampedBottomH) && ok;
+  return ok;
+}
+
 // One dismissal rule for every transient reader confirmation: it clears when its
 // dwell time elapses or the reader presses a navigation button.
 bool EpubReaderActivity::transientFeedbackDismissed(const unsigned long showTimeMs) const {
@@ -7941,6 +8047,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
                                         const int orientedMarginRight, const int orientedMarginBottom,
                                         const int orientedMarginLeft, const bool updatePanel) {
   const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness);
+  // Start bringing panel power rails up before font prewarm and page
+  // composition so the 40-60 ms booster ramp overlaps CPU work (no-op on
+  // drivers that do not support non-blocking power-on).
+  if (updatePanel) renderer.preparePowerOn();
 #if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
   // Log after presentation so serial output does not delay the first pixels.
   // The final stage includes AA rendering, upload, panel waits and history.
@@ -8032,7 +8142,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   // the final page will immediately replace.
   bool deferQueuedTurnRendering = false;
   if (updatePanel) {
-    const bool canDeferRendering = needsTextGrayscale || pageHasImages;
+    // Combined Gray3 panels (EEGO A4) stay faster and flash-free when keeping
+    // single-pass text AA active across queued turns; dropping to B/W would
+    // invalidate Gray3 history and force a 2-pass re-entry when turns settle.
+    const bool canDeferRendering = (needsTextGrayscale && !renderer.combinesGrayscaleBase()) || pageHasImages;
     if (canDeferRendering && pendingManualPageTurns.hasPending()) {
       queuedTurnRendering.beginDecision();
       deferQueuedTurnRendering = queuedTurnRendering.finishDecision(pendingManualPageTurns.hasPending());
@@ -8041,7 +8154,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     }
   }
   const bool deferImageLoading = deferQueuedTurnRendering && pageHasImages;
-  if (deferQueuedTurnRendering) {
+  if (deferQueuedTurnRendering && !renderer.combinesGrayscaleBase()) {
     needsTextGrayscale = false;
   }
   if (deferImageLoading) {
@@ -8239,11 +8352,31 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     LOG_ERR("ERS", "Absolute image grayscale unavailable; using overlay");
   }
   const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
+  struct RefreshIdleHookCtx {
+    EpubReaderActivity* reader;
+    int fontId;
+  } idleHookCtx{this, fontId};
+  struct ClearIdleHook {
+    GfxRenderer& renderer;
+    ~ClearIdleHook() { renderer.setRefreshIdleHook(nullptr, nullptr); }
+  } clearIdleHook{renderer};
+  if (needsAnyGrayscale && renderer.combinesGrayscaleBase() && !deferQueuedTurnRendering && !activeFootnotePreview) {
+    renderer.setRefreshIdleHook(
+        [](void* raw) {
+          auto* ctx = static_cast<RefreshIdleHookCtx*>(raw);
+          ctx->reader->runRefreshIdleWork(ctx->fontId);
+        },
+        &idleHookCtx);
+  }
+  const bool singleToneTextAA = renderer.combinesGrayscaleBase() && !SETTINGS.twoToneTextAA;
   if (needsAnyGrayscale && !pageHasImages &&
-      ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh, deferredGrayscalePlanes, [&]() {
-        composeGrayscaleBuffer();
-        return true;
-      }))
+      ReaderUtils::displayDeferredGrayscale(
+          renderer, pagesUntilFullRefresh, deferredGrayscalePlanes,
+          [&]() {
+            composeGrayscaleBuffer();
+            return true;
+          },
+          singleToneTextAA))
     return true;
   const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
   const bool overlapRefresh =
@@ -8286,9 +8419,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     }
     // The image's own page is handled above and doesn't count toward the full
     // refresh cadence. A grayscale pass leaves gray charge that a fast diff on
-    // the next page can't clear (#2190), so only grayscale pages force that
-    // next ordinary page onto the HALF ghost-cleanup path.
-    if (needsAnyGrayscale) {
+    // the next page can't clear (#2190), so non-combined panels force that
+    // next ordinary page onto the HALF ghost-cleanup path. Combined Gray3
+    // panels track two-gray history across turns without needing forced cleanup.
+    if (needsAnyGrayscale && !renderer.combinesGrayscaleBase()) {
       pagesUntilFullRefresh = 1;
     }
   } else if (needsAnyGrayscale) {

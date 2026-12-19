@@ -107,9 +107,12 @@ class GfxRenderer {
   // operate on a caller-owned scratch holding one horizontal band of physical
   // rows [_stripY0, _stripY0 + _stripRows) instead of the shared framebuffer.
   mutable uint8_t* _stripBuf = nullptr;
+  mutable uint8_t* _grayPairLsbBuf = nullptr;
   mutable int _stripY0 = 0;
   mutable int _stripRows = 0;
   mutable bool _stripActive = false;
+  mutable bool _grayPairActive = false;
+  mutable bool frameBufferLoanForbidden_ = false;
   mutable uint64_t textCullGeneration_ = 0;
   mutable uint32_t textBoundsLookupFailures_ = 0;
   mutable int* textBounds_ = nullptr;  // two physical row bounds, owned by the line render
@@ -274,6 +277,14 @@ class GfxRenderer {
 
   void beginStripTarget(uint8_t* scratch, int stripY0, int stripRows) const;
   void endStripTarget() const;
+  // Single-pass overlay gray target: writes MSB to `msbScratch` and optional
+  // LSB to `lsbScratch` (nullptr for single-tone MSB-only AA where only ink==1
+  // is written). Call with renderMode == GRAYSCALE_MSB.
+  void beginGrayPairTarget(uint8_t* lsbScratch, uint8_t* msbScratch, int stripY0, int stripRows) const;
+  void endGrayPairTarget() const;
+  bool isGrayPairActive() const { return _grayPairActive; }
+  bool hasGrayPairLsb() const { return _grayPairActive && _grayPairLsbBuf != nullptr; }
+  void drawGrayPairPixel(int x, int y, bool writeMsb, bool writeLsb) const;
   bool glyphIntersectsStrip(int x0, int y0, int x1, int y1) const;
   // One immutable page replay, under the renderer's RenderLock. Bounds must not
   // survive font/layout changes or the next page turn. No heap allocation.
@@ -335,6 +346,11 @@ class GfxRenderer {
   void setReaderRefresh(RefreshContent content) const;
   bool supportsTextGrayscale() const;
   bool combinesGrayscaleBase() const;
+  void preparePowerOn() const;
+  void setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) const;
+  bool isRefreshBusy() const;
+  bool canUpdateGrayscaleWindow() const;
+  bool displayGrayscaleWindow(int x, int y, int width, int height) const;
   bool displayRetainedGrayscaleOverlay(int x, int y, int width, int height, bool restore = false) const;
   // Trapezoidal blit used by Flow/iPod-style carousels. Fits the bitmap into a
   // bounding box of width `w` and height `max(hL, hR)` whose top-left is (x, y).
@@ -542,6 +558,23 @@ class GfxRenderer {
    private:
     GfxRenderer& renderer_;
     bool active_ = false;
+  };
+
+  // Prevents nested FrameBufferLoan scopes from lending/clobbering the live
+  // framebuffer (e.g. while an EPD refresh idle hook runs incremental work).
+  class ForbidFrameBufferLoan {
+   public:
+    explicit ForbidFrameBufferLoan(const GfxRenderer& renderer)
+        : renderer_(renderer), previous_(renderer.frameBufferLoanForbidden_) {
+      renderer_.frameBufferLoanForbidden_ = true;
+    }
+    ~ForbidFrameBufferLoan() { renderer_.frameBufferLoanForbidden_ = previous_; }
+    ForbidFrameBufferLoan(const ForbidFrameBufferLoan&) = delete;
+    ForbidFrameBufferLoan& operator=(const ForbidFrameBufferLoan&) = delete;
+
+   private:
+    const GfxRenderer& renderer_;
+    bool previous_;
   };
 
   // Low level functions

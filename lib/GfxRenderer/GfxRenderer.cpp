@@ -82,6 +82,12 @@ void draw2BitFontPixel(const GfxRenderer& renderer, const GfxRenderer::RenderMod
                        uint8_t raw, const bool pixelState) {
   if (renderMode != GfxRenderer::BW) raw = textDarkness::coverage(raw, renderer.getTextDarkness());
   const uint8_t bmpVal = 3 - raw;
+  if (renderer.isGrayPairActive() && renderMode != GfxRenderer::BW) {
+    const bool writeMsb = renderer.hasGrayPairLsb() ? (bmpVal == 1 || bmpVal == 2) : (bmpVal == 2);
+    const bool writeLsb = renderer.hasGrayPairLsb() && (bmpVal == 1);
+    if (writeMsb || writeLsb) renderer.drawGrayPairPixel(x, y, writeMsb, writeLsb);
+    return;
+  }
   if (renderer.grayPlanesAreAbsolute() && renderMode != GfxRenderer::BW) {
     if (raw) {
       const auto pixel = grayPlanePixel(pixelState ? bmpVal : raw, renderMode == GfxRenderer::GRAYSCALE_MSB, true);
@@ -343,9 +349,9 @@ bool GfxRenderer::restoreFrameBufferAfterBuild() {
 }
 
 GfxRenderer::FrameBufferLoan::FrameBufferLoan(GfxRenderer& renderer) : renderer_(renderer) {
-  // Nesting guard: if the framebuffer is already lent out (an outer loan),
-  // stay inert so this end() cannot return storage the outer loan still owns.
-  if (!renderer_.hasFrameBuffer()) return;
+  // Nesting guard: if the framebuffer is already lent out (an outer loan), or
+  // loans are forbidden during an active display refresh hook, stay inert.
+  if (!renderer_.hasFrameBuffer() || renderer_.frameBufferLoanForbidden_) return;
   renderer_.releaseFrameBufferForBuild();
   active_ = true;
 }
@@ -986,6 +992,10 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const 
   physical.dyX = nextX - physical.x;
   physical.dyY = nextY - physical.y;
 
+  if (_grayPairActive && mode != BW && !absoluteGrayPlanes) {
+    glyphBitmap::drawGrayPair(bitmap, width, height, twoBit, state, target, _grayPairLsbBuf, clip, textDarkness_);
+    return;
+  }
   const glyphBitmap::Plane plane = mode == BW              ? glyphBitmap::Plane::BW
                                    : mode == GRAYSCALE_MSB ? glyphBitmap::Plane::GrayMSB
                                                            : glyphBitmap::Plane::GrayLSB;
@@ -1085,9 +1095,29 @@ void GfxRenderer::drawPixel(const int x, const int y, const bool state) const {
 
   if (state) {
     target[byteIndex] &= ~(1 << bitPosition);  // Clear bit
+    if (_grayPairActive && _grayPairLsbBuf) {
+      _grayPairLsbBuf[byteIndex] &= ~(1 << bitPosition);
+    }
   } else {
     target[byteIndex] |= 1 << bitPosition;  // Set bit
   }
+}
+
+void GfxRenderer::drawGrayPairPixel(const int x, const int y, const bool writeMsb, const bool writeLsb) const {
+  if (!_grayPairActive) return;
+  if (textClipActive_ && (x < textClipLeft_ || x >= textClipRight_ || y < textClipTop_ || y >= textClipBottom_)) {
+    return;
+  }
+  int phyX = 0;
+  int phyY = 0;
+  rotateCoordinates(orientation, x, y, &phyX, &phyY, panelWidth, panelHeight);
+  if (phyX < 0 || phyX >= panelWidth || phyY < _stripY0 || phyY >= _stripY0 + _stripRows) {
+    return;
+  }
+  const uint32_t byteIndex = static_cast<uint32_t>(phyY - _stripY0) * panelWidthBytes + (phyX / 8);
+  const uint8_t mask = static_cast<uint8_t>(1u << (7 - (phyX % 8)));
+  if (writeMsb) _stripBuf[byteIndex] |= mask;
+  if (writeLsb && _grayPairLsbBuf) _grayPairLsbBuf[byteIndex] |= mask;
 }
 
 namespace {
@@ -2499,7 +2529,11 @@ void GfxRenderer::fillPolygon(const int* xPoints, const int* yPoints, int numPoi
 void GfxRenderer::clearScreen(const uint8_t color) const {
   if (_stripActive) {
     // Clear only the active band's scratch, not the shared framebuffer.
-    memset(_stripBuf, color, static_cast<size_t>(panelWidthBytes) * _stripRows);
+    const size_t bytes = static_cast<size_t>(panelWidthBytes) * _stripRows;
+    memset(_stripBuf, color, bytes);
+    if (_grayPairActive && _grayPairLsbBuf) {
+      memset(_grayPairLsbBuf, color, bytes);
+    }
     return;
   }
   display.clearScreen(color);
@@ -2511,17 +2545,34 @@ void GfxRenderer::beginStripTarget(uint8_t* scratch, int stripY0, int stripRows)
   // the downstream uint16_t cast in writeGrayscalePlaneStrip.
   assert(scratch != nullptr && stripRows > 0 && stripY0 >= 0 && stripY0 <= static_cast<int>(panelHeight) - stripRows);
   _stripBuf = scratch;
+  _grayPairLsbBuf = nullptr;
   _stripY0 = stripY0;
   _stripRows = stripRows;
   _stripActive = true;
+  _grayPairActive = false;
 }
 
 void GfxRenderer::endStripTarget() const {
   _stripActive = false;
+  _grayPairActive = false;
   _stripBuf = nullptr;
+  _grayPairLsbBuf = nullptr;
   _stripY0 = 0;
   _stripRows = 0;
 }
+
+void GfxRenderer::beginGrayPairTarget(uint8_t* lsbScratch, uint8_t* msbScratch, int stripY0, int stripRows) const {
+  assert(msbScratch != nullptr && stripRows > 0 && stripY0 >= 0 &&
+         stripY0 <= static_cast<int>(panelHeight) - stripRows);
+  _stripBuf = msbScratch;
+  _grayPairLsbBuf = lsbScratch;
+  _stripY0 = stripY0;
+  _stripRows = stripRows;
+  _stripActive = true;
+  _grayPairActive = true;
+}
+
+void GfxRenderer::endGrayPairTarget() const { endStripTarget(); }
 
 GfxRenderer::TextCullingScope::TextCullingScope(const GfxRenderer& renderer, const bool enabled) : renderer_(renderer) {
   assert(renderer_.textCullGeneration_ == 0);
@@ -3475,6 +3526,79 @@ bool GfxRenderer::combinesGrayscaleBase() const {
 #else
   const auto caps = display.grayscaleCapabilities(HalDisplay::GrayscaleMode::Overlay);
   return caps.supported() && caps.base == HalDisplay::GrayscaleBase::Combined;
+#endif
+}
+
+namespace {
+template <typename Display>
+void callPreparePowerOnIfSupported(Display& d) {
+  if constexpr (requires { d.preparePowerOn(); }) d.preparePowerOn();
+}
+template <typename Display>
+void callSetRefreshIdleHookIfSupported(Display& d, void (*hook)(void*), void* ctx) {
+  if constexpr (requires { d.setRefreshIdleHook(hook, ctx); }) d.setRefreshIdleHook(hook, ctx);
+}
+template <typename Display>
+bool callIsRefreshBusyIfSupported(const Display& d) {
+  if constexpr (requires { d.isRefreshBusy(); }) return d.isRefreshBusy();
+  return false;
+}
+template <typename Display>
+bool callCanUpdateGrayscaleWindowIfSupported(const Display& d) {
+  if constexpr (requires { d.canUpdateGrayscaleWindow(); }) return d.canUpdateGrayscaleWindow();
+  return false;
+}
+template <typename Display>
+bool callDisplayGrayscaleWindowIfSupported(Display& d, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  if constexpr (requires { d.displayGrayscaleWindow(x, y, w, h); }) return d.displayGrayscaleWindow(x, y, w, h);
+  return false;
+}
+}  // namespace
+
+void GfxRenderer::preparePowerOn() const {
+#ifndef SIMULATOR
+  callPreparePowerOnIfSupported(display);
+#endif
+}
+
+void GfxRenderer::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) const {
+#ifndef SIMULATOR
+  callSetRefreshIdleHookIfSupported(display, hook, ctx);
+#else
+  (void)hook;
+  (void)ctx;
+#endif
+}
+
+bool GfxRenderer::isRefreshBusy() const {
+#ifdef SIMULATOR
+  return false;
+#else
+  return callIsRefreshBusyIfSupported(display);
+#endif
+}
+
+bool GfxRenderer::canUpdateGrayscaleWindow() const {
+#ifdef SIMULATOR
+  return false;
+#else
+  return !fadingFix && callCanUpdateGrayscaleWindowIfSupported(display);
+#endif
+}
+
+bool GfxRenderer::displayGrayscaleWindow(int x, int y, int width, int height) const {
+  if (x < 0 || y < 0 || width <= 0 || height <= 0 || x >= getScreenWidth() || y >= getScreenHeight() ||
+      width > getScreenWidth() - x || height > getScreenHeight() - y)
+    return false;
+#ifdef SIMULATOR
+  return false;
+#else
+  if (fadingFix) return false;
+  int ax, ay, bx, by;
+  rotateCoordinates(orientation, x, y, &ax, &ay, panelWidth, panelHeight);
+  rotateCoordinates(orientation, x + width - 1, y + height - 1, &bx, &by, panelWidth, panelHeight);
+  return callDisplayGrayscaleWindowIfSupported(display, std::min(ax, bx), std::min(ay, by), std::abs(ax - bx) + 1,
+                                               std::abs(ay - by) + 1);
 #endif
 }
 

@@ -851,6 +851,7 @@ void TxtReaderActivity::render(RenderLock&&) {
 
 void TxtReaderActivity::renderPage() {
   const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness);
+  renderer.preparePowerOn();
   const int contentWidth = viewportWidth;
 
   const ReaderRuling ruling{SETTINGS.ruledLines, cachedOrientedMarginLeft, contentWidth,
@@ -900,11 +901,14 @@ void TxtReaderActivity::renderPage() {
   renderStatusBar();
 
   const bool needsTextGrayscale = SETTINGS.textAntiAliasing && renderer.supportsTextGrayscale();
-  const bool deferred = needsTextGrayscale && ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh,
-                                                                                    deferredGrayscalePlanes, [&]() {
-                                                                                      renderLines();
-                                                                                      return true;
-                                                                                    });
+  const bool singleToneTextAA = renderer.combinesGrayscaleBase() && !SETTINGS.twoToneTextAA;
+  const bool deferred = needsTextGrayscale && ReaderUtils::displayDeferredGrayscale(
+                                                  renderer, pagesUntilFullRefresh, deferredGrayscalePlanes,
+                                                  [&]() {
+                                                    renderLines();
+                                                    return true;
+                                                  },
+                                                  singleToneTextAA);
   if (!deferred) {
     auto request = needsTextGrayscale && renderer.combinesGrayscaleBase() ? ReaderUtils::PageRefresh::GrayscaleBase
                                                                           : ReaderUtils::PageRefresh::Blocking;
@@ -949,6 +953,35 @@ void TxtReaderActivity::renderStatusBar() const {
   content.darkMode = ReaderUtils::readerDarkModeEnabled();
   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content);
   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
+}
+
+bool TxtReaderActivity::tryRefreshStatusBar() {
+  if (!txt || !initialized || !statusBarVisible || quickActionsPopup.isActive() || !renderer.hasFrameBuffer() ||
+      !renderer.canUpdateGrayscaleWindow()) {
+    return false;
+  }
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  const int topH = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top, renderer);
+  const int bottomH = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom, renderer);
+  if (topH <= 0 && bottomH <= 0) return true;
+
+  int marginTop, marginRight, marginBottom, marginLeft;
+  renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+  const int topY = std::clamp(UITheme::getTopStatusBarY(renderer), 0, screenH);
+  const int clampedTopH = std::min(topH, screenH - topY);
+  const int bottomY = std::clamp(screenH - marginBottom - bottomH, 0, screenH);
+  const int clampedBottomH = std::min(bottomH, screenH - bottomY);
+
+  renderer.setRenderMode(GfxRenderer::BW);
+  if (clampedTopH > 0) renderer.fillRect(0, topY, screenW, clampedTopH, false);
+  if (clampedBottomH > 0) renderer.fillRect(0, bottomY, screenW, clampedBottomH, false);
+  renderStatusBar();
+
+  bool ok = true;
+  if (clampedTopH > 0) ok = renderer.displayGrayscaleWindow(0, topY, screenW, clampedTopH) && ok;
+  if (clampedBottomH > 0) ok = renderer.displayGrayscaleWindow(0, bottomY, screenW, clampedBottomH) && ok;
+  return ok;
 }
 
 bool TxtReaderActivity::getFrontlightPanelBookDetails(FrontlightPanelBookDetails& details) {

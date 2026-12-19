@@ -504,6 +504,16 @@ void ActivityManager::renderTaskLoop() {
       continue;
     }
     entryRenderRequested = false;
+    const bool statusBarOnly = statusBarUpdateOnly.exchange(false, std::memory_order_relaxed);
+    if (statusBarOnly && !restoredActivityNeedsRender && currentActivity && currentActivity->tryRefreshStatusBar()) {
+      TaskHandle_t waiter = nullptr;
+      taskENTER_CRITICAL(&renderStateMux);
+      waiter = waitingTaskHandle;
+      waitingTaskHandle = nullptr;
+      taskEXIT_CRITICAL(&renderStateMux);
+      if (waiter) xTaskNotify(waiter, 1, eIncrement);
+      continue;
+    }
     TouchRegistry::getInstance().setEnabled(mappedInput.hasTouch());
     TouchRegistry::getInstance().beginFrame();
     if (currentActivity) {
@@ -1484,6 +1494,7 @@ ScreenshotInfo ActivityManager::getScreenshotInfo() const {
 }
 
 void ActivityManager::requestUpdate(bool immediate) {
+  statusBarUpdateOnly.store(false, std::memory_order_relaxed);
   if (immediate) {
     if (renderTaskHandle) {
       xTaskNotify(renderTaskHandle, 1, eIncrement);
@@ -1491,6 +1502,13 @@ void ActivityManager::requestUpdate(bool immediate) {
   } else {
     // Deferring the update until current loop is finished
     // This is to avoid multiple updates being requested in the same loop
+    requestedUpdate = true;
+  }
+}
+
+void ActivityManager::requestStatusBarUpdate() {
+  if (!requestedUpdate.load(std::memory_order_relaxed)) {
+    statusBarUpdateOnly.store(true, std::memory_order_relaxed);
     requestedUpdate = true;
   }
 }

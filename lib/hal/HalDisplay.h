@@ -62,6 +62,14 @@ class HalDisplay {
   // Called under RenderLock around book-page presentation, including its AA pass.
   void setReaderRefresh(bool reading);
   void setOverlayFullTone(bool fullTone);
+  // Start bringing panel power rails up without blocking on BUSY.
+  void preparePowerOn();
+  // One-shot host work to run while the next page-turn waveform drives the panel.
+  void setRefreshIdleHook(void (*hook)(void* ctx), void* ctx);
+  // Live hardware BUSY pin state (true while a refresh waveform is active).
+  bool isRefreshBusy() const;
+  bool canUpdateGrayscaleWindow() const;
+  bool displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height);
   bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool restore);
   // Restore the controller's old-image plane from the saved Quick Resume frame.
   // Returns false when the SDK or panel cannot support a differential first paint.

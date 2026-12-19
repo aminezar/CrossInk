@@ -176,3 +176,56 @@ TEST(GlyphBitmap, StrongerTextRetainsGrayEdgesAndSolidCores) {
     for (uint8_t ink = 1; ink < 3; ++ink) EXPECT_GE(textDarkness::coverage(ink, level), ink);
   }
 }
+
+TEST(GlyphBitmap, DrawGrayPairMatchesSeparateMsbAndLsbPassesAndSingleToneMask) {
+  for (int orientation = 0; orientation < 4; ++orientation) {
+    for (int rotation = 0; rotation < 2; ++rotation) {
+      for (bool twoBit : {false, true}) {
+        for (bool state : {false, true}) {
+          for (uint8_t darkness : {0, 1, 2}) {
+            const int width = 19, height = 13, x = 7, y = 9, originY = 5, rows = 15;
+            const auto [dxX, dxY, dyX, dyY] = AXES[rotation];
+            const glyphBitmap::Frame logical{x, y, dxX, dxY, dyX, dyY};
+            std::vector<uint8_t> bitmap((width * height * (twoBit ? 2 : 1) + 7) / 8);
+            for (size_t i = 0; i < bitmap.size(); ++i) bitmap[i] = static_cast<uint8_t>(i * 73 + 0x1b);
+
+            const Rect clipRect{2, 3, 28, 25};
+            glyphBitmap::Clip local{0, 0, width, height};
+            glyphBitmap::clipToRect(logical, clipRect.left, clipRect.top, clipRect.right, clipRect.bottom, local);
+
+            const auto [px, py] = physical(orientation, x, y);
+            const auto [xx, xy] = physical(orientation, x + dxX, y + dxY);
+            const auto [yx, yy] = physical(orientation, x + dyX, y + dyY);
+            const glyphBitmap::Frame physFrame{px, py, xx - px, xy - py, yx - px, yy - py};
+
+            // Dual-plane drawGrayPair must match separate GrayMSB + GrayLSB draw() calls bit-for-bit.
+            std::vector<uint8_t> expMsb(rows * STRIDE, 0), expLsb(rows * STRIDE, 0);
+            std::vector<uint8_t> actMsb(rows * STRIDE, 0), actLsb(rows * STRIDE, 0);
+            glyphBitmap::draw(bitmap.data(), width, height, twoBit, Plane::GrayMSB, state,
+                              {expMsb.data(), PANEL_WIDTH, STRIDE, originY, rows, physFrame}, local, false, darkness);
+            glyphBitmap::draw(bitmap.data(), width, height, twoBit, Plane::GrayLSB, state,
+                              {expLsb.data(), PANEL_WIDTH, STRIDE, originY, rows, physFrame}, local, false, darkness);
+            glyphBitmap::drawGrayPair(bitmap.data(), width, height, twoBit, state,
+                                      {actMsb.data(), PANEL_WIDTH, STRIDE, originY, rows, physFrame}, actLsb.data(),
+                                      local, darkness);
+            EXPECT_EQ(actMsb, expMsb);
+            EXPECT_EQ(actLsb, expLsb);
+
+            // Single-tone drawGrayPair (lsbBuffer == nullptr) must match (expMsb & ~expLsb) for 2bpp glyphs.
+            if (twoBit) {
+              std::vector<uint8_t> singleMsb(rows * STRIDE, 0);
+              glyphBitmap::drawGrayPair(bitmap.data(), width, height, twoBit, state,
+                                        {singleMsb.data(), PANEL_WIDTH, STRIDE, originY, rows, physFrame}, nullptr,
+                                        local, darkness);
+              std::vector<uint8_t> expectedSingle(rows * STRIDE, 0);
+              for (size_t i = 0; i < expectedSingle.size(); ++i) {
+                expectedSingle[i] = static_cast<uint8_t>(expMsb[i] & ~expLsb[i]);
+              }
+              EXPECT_EQ(singleMsb, expectedSingle);
+            }
+          }
+        }
+      }
+    }
+  }
+}
