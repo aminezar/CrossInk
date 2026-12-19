@@ -34,8 +34,8 @@ class HalDisplay {
   // counter; otherwise the first two paints get promoted to FULL
   // (~770ms each on X3).
   void begin(bool seamless = false);
-  // Starts hardware initialization on SDMMC S3 boards; begin() joins it before
-  // applying wake policy. SPI boards keep their existing synchronous path.
+  // Starts hardware initialization on SDMMC and dedicated-SPI S3 boards; begin()
+  // joins it before applying wake policy. Shared-SPI boards keep their synchronous path.
   void startBegin();
 
   // Selected SDK driver identity; nullptr before display initialization.

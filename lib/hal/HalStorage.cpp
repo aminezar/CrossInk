@@ -2,6 +2,7 @@
 #include "HalStorage.h"
 
 #include <Arduino.h>
+#include <BoardConfig.h>
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <HalClock.h>
 #include <Logging.h>
@@ -14,6 +15,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <new>
+#include <optional>
 
 #include "HalFileWriteAnchor.h"
 #include "HalSpiBus.h"
@@ -132,17 +134,31 @@ HalStorage::~HalStorage() = default;
 
 class HalStorage::StorageLock {
  public:
-  StorageLock() : spiLock() { xSemaphoreTake(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
+  StorageLock() {
+    if (needsSharedSpiLock()) spiLock.emplace();
+    xSemaphoreTake(HalStorage::getInstance().storageMutex, portMAX_DELAY);
+  }
   ~StorageLock() { xSemaphoreGive(HalStorage::getInstance().storageMutex); }
 
  private:
-  HalSpiBus::Lock spiLock;
+  static bool needsSharedSpiLock() {
+#if FREEINK_SD_SDMMC
+    return false;
+#else
+    return !BoardConfig::ACTIVE.sd.separateSpi;
+#endif
+  }
+
+  std::optional<HalSpiBus::Lock> spiLock;
 };
 
 // begin() and ready() are only called from setup, no need to acquire mutex for them
 
 bool HalStorage::begin() {
-  HalSpiBus::Lock spiLock;
+  std::optional<HalSpiBus::Lock> spiLock;
+#if !FREEINK_SD_SDMMC
+  if (!BoardConfig::ACTIVE.sd.separateSpi) spiLock.emplace();
+#endif
   return SDCard.begin();
 }
 
