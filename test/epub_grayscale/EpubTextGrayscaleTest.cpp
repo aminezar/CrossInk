@@ -1112,3 +1112,104 @@ TEST(EpubTextGrayscaleTest, CullingIncludesFallbackSyntheticInkAndDecorations) {
     }
   }
 }
+
+TEST(EpubTextGrayscaleTest, SingleToneDriverTextDarknessKeepsSoftwareInkUnchanged) {
+  HalDisplay display(64, 32);
+  GfxRenderer renderer(display);
+  renderer.begin();
+
+  EXPECT_EQ(renderer.getTextDarkness(), 0);
+  EXPECT_EQ(renderer.getDriverTextDarkness(), 0);
+  EXPECT_TRUE(display.driverDarknessCalls.empty());
+
+  {
+    const GfxRenderer::TextDarknessScope scope(renderer, 2, /*singleToneDriver=*/true);
+    EXPECT_EQ(renderer.getTextDarkness(), 0);
+    EXPECT_EQ(renderer.getDriverTextDarkness(), 2);
+    ASSERT_EQ(display.driverDarknessCalls.size(), 1u);
+    EXPECT_EQ(display.driverDarknessCalls.back(), 2);
+
+    // Software scope nested inside switches back to software remapping and resets driver darkness.
+    {
+      const GfxRenderer::TextDarknessScope swScope(renderer, 1, /*singleToneDriver=*/false);
+      EXPECT_EQ(renderer.getTextDarkness(), 1);
+      EXPECT_EQ(renderer.getDriverTextDarkness(), 0);
+      ASSERT_EQ(display.driverDarknessCalls.size(), 2u);
+      EXPECT_EQ(display.driverDarknessCalls.back(), 0);
+    }
+    EXPECT_EQ(renderer.getTextDarkness(), 0);
+    EXPECT_EQ(renderer.getDriverTextDarkness(), 2);
+    ASSERT_EQ(display.driverDarknessCalls.size(), 3u);
+    EXPECT_EQ(display.driverDarknessCalls.back(), 2);
+  }
+  EXPECT_EQ(renderer.getTextDarkness(), 0);
+  EXPECT_EQ(renderer.getDriverTextDarkness(), 0);
+  ASSERT_EQ(display.driverDarknessCalls.size(), 4u);
+  EXPECT_EQ(display.driverDarknessCalls.back(), 0);
+}
+
+TEST(EpubTextGrayscaleTest, FillRectGrayHighlightMasksAgainstBwAndPreservesExistingAa) {
+  HalDisplay display(64, 32);
+  GfxRenderer renderer(display);
+  renderer.begin();
+
+  auto bitSet = [](const uint8_t* buf, int stride, int phyX, int phyY) {
+    return (buf[phyY * stride + (phyX >> 3)] & (0x80u >> (phyX & 7))) != 0;
+  };
+
+  // Native orientation (LandscapeCounterClockwise: logical == physical).
+  renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+  renderer.clearScreen(0xFF);  // white paper
+  // Black text stroke at (10, 8) and AA-covered pixel at (11, 8).
+  renderer.drawPixel(10, 8, true);
+  renderer.drawPixel(11, 8, true);
+
+  std::vector<uint8_t> msb(display.bw.size(), 0x00);
+  // Pre-existing AA light-gray bit at (11, 8) in MSB.
+  msb[8 * display.stride + (11 >> 3)] |= static_cast<uint8_t>(0x80u >> (11 & 7));
+
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+  renderer.beginStripTarget(msb.data(), 0, display.height);
+  renderer.beginTextClip(6, 6, 12, 10);  // clip to [6, 18) x [6, 16)
+  renderer.fillRectGrayHighlight(4, 4, 20, 16);
+  renderer.endTextClip();
+  renderer.endStripTarget();
+
+  // Inside clip & white background -> shaded soft gray (MSB=1).
+  EXPECT_TRUE(bitSet(msb.data(), display.stride, 6, 6));
+  EXPECT_TRUE(bitSet(msb.data(), display.stride, 12, 8));
+  EXPECT_TRUE(bitSet(msb.data(), display.stride, 17, 15));
+  // Outside textClip -> untouched (MSB=0).
+  EXPECT_FALSE(bitSet(msb.data(), display.stride, 5, 6));
+  EXPECT_FALSE(bitSet(msb.data(), display.stride, 18, 8));
+  // Black text pixel (BW=0, no prior MSB) -> stays jet black (MSB=0).
+  EXPECT_FALSE(bitSet(msb.data(), display.stride, 10, 8));
+  // AA pixel (BW=0, prior MSB=1) -> existing AA bit preserved (MSB=1).
+  EXPECT_TRUE(bitSet(msb.data(), display.stride, 11, 8));
+
+  // Verify BW-chunked backup fallback path (!stripActive).
+  renderer.setRenderMode(GfxRenderer::BW);
+  ASSERT_TRUE(renderer.storeBwBuffer());
+  renderer.clearScreen(0x00);
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+  renderer.fillRectGrayHighlight(8, 8, 8, 4);
+  EXPECT_TRUE(bitSet(display.bw.data(), display.stride, 9, 8));
+  EXPECT_FALSE(bitSet(display.bw.data(), display.stride, 10, 8));
+  EXPECT_TRUE(bitSet(display.bw.data(), display.stride, 12, 8));
+  renderer.setRenderMode(GfxRenderer::BW);
+  renderer.restoreBwBuffer();
+}
+
+TEST(EpubTextGrayscaleTest, DisplayWindowRotatesAndAlignsLogicalRect) {
+  HalDisplay display(800, 480);
+  GfxRenderer renderer(display);
+  renderer.begin();
+  renderer.setOrientation(GfxRenderer::Portrait);
+  renderer.displayWindow(10, 20, 100, 50);
+  ASSERT_EQ(display.windowCalls.size(), 1u);
+  const auto& call = display.windowCalls.back();
+  EXPECT_EQ(call.x % 8, 0);
+  EXPECT_EQ(call.w % 8, 0);
+  EXPECT_GT(call.w, 0);
+  EXPECT_GT(call.h, 0);
+}

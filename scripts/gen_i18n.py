@@ -863,6 +863,7 @@ def main(
     strip_unused: bool = False,
     verbose: bool = False,
     builtin_langs: Optional[str] = "en",
+    include_eego_a4: bool = True,
 ) -> None:
     # Default paths (relative to project root)
     default_translations_dir = "lib/I18n/translations"
@@ -958,6 +959,10 @@ def main(
         source_keys = [key for key in parse_yaml_file(str(Path(translations_dir) / "english.yaml"))
                        if key.startswith("STR_")]
         keyset_sha256 = hashlib.sha256(("\n".join(source_keys) + "\n").encode("utf-8")).hexdigest()
+
+        # Source scanning sees keys inside device guards even on other boards.
+        if not include_eego_a4:
+            unused_set.update(k for k in string_keys if k.startswith("STR_EEGO_A4_"))
 
         if unused_set and strip_unused:
             string_keys = [k for k in string_keys if k not in unused_set]
@@ -1065,6 +1070,7 @@ else:
         Import("env")
         main(
             strip_unused=True,
+            include_eego_a4="-DFREEINK_DEVICE_EEGO_A4=1" in env.GetProjectOption("build_flags"),
             builtin_langs=env.GetProjectOption("custom_i18n_builtin_langs", "en"),
         )
         keys_path = Path("lib/I18n/I18nKeys.h")

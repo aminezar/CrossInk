@@ -23,6 +23,11 @@ void setReaderRefreshIfSupported(Display& display, bool reading) {
 }
 
 template <typename Display>
+void setTextDarknessIfSupported(Display& display, uint8_t level) {
+  if constexpr (requires { display.setTextDarkness(level); }) display.setTextDarkness(level);
+}
+
+template <typename Display>
 bool retainedGrayscaleOverlayIfSupported(Display& display, uint16_t x, uint16_t y, uint16_t width, uint16_t height,
                                          bool restore) {
   if constexpr (requires { display.displayRetainedGrayscaleOverlay(x, y, width, height, restore); }) {
@@ -128,6 +133,28 @@ void HalDisplay::displayBuffer(HalDisplay::RefreshMode mode, bool turnOffScreen)
   einkDisplay.displayBuffer(convertRefreshMode(mode), turnOffScreen);
 }
 
+void HalDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen) {
+#ifdef SIMULATOR
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  displayBuffer(FAST_REFRESH, turnOffScreen);
+#else
+  // X4 UC8279 limits the scan. UC8179 Pro/Classic and A4 hold unchanged pixels.
+  const auto controller = BoardConfig::ACTIVE.displayController;
+  if ((controller == BoardConfig::DisplayController::UC8279 && !gpio.deviceIsX3()) ||
+      (controller == BoardConfig::DisplayController::UC8179 &&
+       (BoardConfig::isX4Pro() || BoardConfig::isX4Classic())) ||
+      BoardConfig::isEegoA4()) {
+    HalSpiBus::Lock spiLock;
+    einkDisplay.displayWindow(x, y, w, h, turnOffScreen);
+    return;
+  }
+  displayBuffer(FAST_REFRESH, turnOffScreen);
+#endif
+}
+
 void HalDisplay::setInverted(bool inverted) {
   HalSpiBus::Lock spiLock;
   einkDisplay.setInverted(inverted);
@@ -190,6 +217,14 @@ void HalDisplay::setReaderRefresh(bool reading) {
 
 void HalDisplay::setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
 
+void HalDisplay::setTextDarkness(uint8_t level) {
+#ifndef SIMULATOR
+  setTextDarknessIfSupported(einkDisplay, level);
+#else
+  (void)level;
+#endif
+}
+
 bool HalDisplay::displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height,
                                                  bool restore) {
   HalSpiBus::Lock spiLock;
@@ -202,6 +237,24 @@ void HalDisplay::deepSleep() {
   HalSpiBus::Lock spiLock;
   einkDisplay.deepSleep();
 }
+
+void HalDisplay::refreshVcom() {
+#ifndef SIMULATOR
+  HalSpiBus::Lock spiLock;
+  einkDisplay.refreshVcom();
+#endif
+}
+
+#if FREEINK_DEVICE_EEGO_A4
+uint8_t HalDisplay::calibrateVcom() {
+#ifdef SIMULATOR
+  return 0;
+#else
+  HalSpiBus::Lock spiLock;
+  return einkDisplay.calibrateVcom();
+#endif
+}
+#endif
 
 uint8_t* HalDisplay::getFrameBuffer() const { return einkDisplay.getFrameBuffer(); }
 

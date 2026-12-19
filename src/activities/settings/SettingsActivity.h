@@ -26,6 +26,9 @@ enum class SettingAction {
   CustomiseStatusBar,
   DisplayStatusBar,
   ScreenCalibration,
+#if FREEINK_DEVICE_EEGO_A4
+  CalibrateDisplay,
+#endif
   KOReaderSync,
   OPDSBrowser,
   Plugins,
@@ -296,6 +299,7 @@ class SettingsActivity final : public Activity {
   SettingAction parentSubmenu = SettingAction::None;
 
   OptionPopup optionPopup;
+  bool redrawPopupBackground = false;
   HeapObject<I18n::Catalog> languageCatalog;
   I18n::Option pendingLanguage;
   bool languageDownloadsOpen = false;

@@ -56,12 +56,16 @@ class HalDisplay {
                             bool fromProgmem = false) const;
 
   void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+  void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   // Persistently invert panel output while leaving framebuffer drawing in its
   // normal logical colors.
   void setInverted(bool inverted);
   // Called under RenderLock around book-page presentation, including its AA pass.
   void setReaderRefresh(bool reading);
   void setOverlayFullTone(bool fullTone);
+  // Sets driver-side text darkness level (0 = normal, 1 = dark, 2 = darker)
+  // for panels that handle single-gray darkness in their LUT.
+  void setTextDarkness(uint8_t level);
   bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool restore);
   // Restore the controller's old-image plane from the saved Quick Resume frame.
   // Returns false when the SDK or panel cannot support a differential first paint.
@@ -90,6 +94,12 @@ class HalDisplay {
 
   // Power management
   void deepSleep();
+  // Measures and records VCOM_DC where the panel supports it (EEGO A4). Takes
+  // several seconds and disturbs the image on screen: redraw afterwards.
+  void refreshVcom();
+#if FREEINK_DEVICE_EEGO_A4
+  uint8_t calibrateVcom();
+#endif
   // Caller holds RenderLock; parks the controller without changing device sleep or frontlight.
   void controllerIdle();
 

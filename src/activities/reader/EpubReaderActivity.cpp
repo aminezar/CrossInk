@@ -7940,7 +7940,13 @@ void EpubReaderActivity::prepareCurrentSectionForRelayout(const bool preserveSta
 bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fontId, const int orientedMarginTop,
                                         const int orientedMarginRight, const int orientedMarginBottom,
                                         const int orientedMarginLeft, const bool updatePanel) {
-  const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness);
+#ifndef SIMULATOR
+  const bool singleToneDriverDarkness =
+      BoardConfig::isEegoA4() && renderer.combinesGrayscaleBase() && !SETTINGS.twoToneTextAA && !page->hasImages();
+#else
+  constexpr bool singleToneDriverDarkness = false;
+#endif
+  const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness, singleToneDriverDarkness);
 #if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
   // Log after presentation so serial output does not delay the first pixels.
   // The final stage includes AA rendering, upload, panel waits and history.
@@ -8049,6 +8055,17 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   }
   const bool pageHasImagesNeedingDecode =
       !deferImageLoading && pageHasImages && page->hasImagesNeedingDecode(needsImageGrayscale);
+#ifndef SIMULATOR
+  const bool absoluteImageGrayscale =
+      needsImageGrayscale && !gpio.deviceIsX3() && renderer.supportsAbsoluteGrayscale() &&
+      (BoardConfig::isPicco() || BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279);
+  const bool softGrayClippingHighlights = updatePanel && BoardConfig::isEegoA4() && renderer.combinesGrayscaleBase() &&
+                                          needsTextGrayscale && !renderer.isDisplayInverted() &&
+                                          !absoluteImageGrayscale;
+#else
+  constexpr bool absoluteImageGrayscale = false;
+  constexpr bool softGrayClippingHighlights = false;
+#endif
 
   if (updatePanel) {
     // First-page glyph and image checks can be slower than opening the book.
@@ -8057,8 +8074,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     openingFeedback.finish();
   }
 
-  const auto finalizeBufferComposition = [&]() {
-    drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft);
+  const auto finalizeBufferComposition = [&](const bool softGray = false) {
+    drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft, softGray);
     drawPublisherPageMarkers(renderer, *page, orientedMarginTop, contentBottom, foregroundBlack);
 #if CROSSINK_APP_CAP_TOUCH
     if (activeFootnotePreview) {
@@ -8093,10 +8110,18 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
       page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack,
                          SETTINGS.imageGrayscale);
     }
-    finalizeBufferComposition();
+    finalizeBufferComposition(softGrayClippingHighlights);
   };
 
   bool imageReplayOk = true;
+  auto renderGrayscaleOverlays = [&]() {
+    if (softGrayClippingHighlights) {
+      drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft, /*softGray=*/true);
+    }
+    if (needsTextGrayscale) {
+      renderStatusBar();
+    }
+  };
   const auto composeGrayscaleBuffer = [&]() {
     if (needsTextGrayscale) {
       page->renderText(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack);
@@ -8104,7 +8129,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     if (needsImageGrayscale) {
       imageReplayOk = page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop) && imageReplayOk;
     }
-    finalizeBufferComposition();
+    finalizeBufferComposition(softGrayClippingHighlights);
+    if (needsTextGrayscale) {
+      renderStatusBar();
+    }
   };
   if (updatePanel && pageHasImagesNeedingDecode) {
     drawTextAndRules();
@@ -8203,13 +8231,6 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     pagesUntilFullRefresh = 1;
     return true;
   };
-#ifndef SIMULATOR
-  const bool absoluteImageGrayscale =
-      needsImageGrayscale && !gpio.deviceIsX3() && renderer.supportsAbsoluteGrayscale() &&
-      (BoardConfig::isPicco() || BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279);
-#else
-  constexpr bool absoluteImageGrayscale = false;
-#endif
   if (absoluteImageGrayscale && ReaderUtils::allocateDeferredGrayscalePlanes(renderer, deferredGrayscalePlanes)) {
     const auto baseMode = pagesUntilFullRefresh < 0 ? manualScreenRefreshMode()
                           : cleanImageBasePending   ? HalDisplay::HALF_REFRESH
@@ -8319,10 +8340,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     ensureGrayscaleStripScratch();
   }
   bool imageReplayFailed = false;
-  if (EpubGrayscale::runTiledGrayscalePass(renderer, *page, fontId, orientedMarginLeft, orientedMarginTop,
-                                           foregroundBlack, needsTextGrayscale, needsImageGrayscale,
-                                           grayscaleStripScratch.get(), grayscaleStripScratchSize, overlapRefresh,
-                                           &imageReplayFailed)) {
+  if (EpubGrayscale::runTiledGrayscalePass(
+          renderer, *page, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack, needsTextGrayscale,
+          needsImageGrayscale, grayscaleStripScratch.get(), grayscaleStripScratchSize, overlapRefresh,
+          &imageReplayFailed,
+          [](void* context) { (*static_cast<const decltype(renderGrayscaleOverlays)*>(context))(); },
+          &renderGrayscaleOverlays)) {
     return true;
   }
   if (imageReplayFailed) return displayMonochromePage();
@@ -8333,6 +8356,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   if (needsAnyGrayscale && !storedBwBuffer) {
     LOG_ERR("ERS", "Skipping grayscale enhancement: failed to store BW backup");
     if (needsImageGrayscale) return displayMonochromePage();
+    if (softGrayClippingHighlights) {
+      // Restore B/W highlight markers before the monochrome fallback paints.
+      drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft, /*softGray=*/false);
+    }
     // A combined driver has not painted this page yet. Complete its B/W fallback
     // while the live framebuffer still contains the intact page.
     renderer.cleanupGrayscaleWithFrameBuffer();
@@ -8425,8 +8452,14 @@ bool EpubReaderActivity::handleTouchFootnoteLink(const int touchX, const int tou
 #endif
 
 void EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
-                                                const int orientedMarginLeft) const {
-  if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) {
+                                                const int orientedMarginLeft, const bool softGray) const {
+  const auto renderMode = renderer.getRenderMode();
+  if (!section || !CLIPPINGS.hasClippings()) {
+    return;
+  }
+  if (softGray) {
+    if (renderMode != GfxRenderer::GRAYSCALE_MSB) return;
+  } else if (renderMode != GfxRenderer::BW) {
     return;
   }
 
@@ -8464,9 +8497,14 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
     return;
   }
 
-  // Add only the ink dots of the light-gray marker. Painting the spaces
-  // between dots white would erase ruled lines and neighboring descenders.
+  // Add only the ink dots of the light-gray marker in B/W mode, or shade the
+  // paper background directly in GRAYSCALE_MSB on EEGO A4 Gray3 pages. Painting
+  // spaces white in B/W mode would erase ruled lines and neighboring descenders.
   const auto drawMarker = [&](int x, int y, int width, int height) {
+    if (softGray) {
+      renderer.fillRectGrayHighlight(x, y, width, height);
+      return;
+    }
     const int right = std::min(x + width, renderer.getScreenWidth());
     const int bottom = std::min(y + height, renderer.getScreenHeight());
     const int left = (std::max(0, x) + 1) & ~1;

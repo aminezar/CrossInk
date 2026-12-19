@@ -597,6 +597,10 @@ void SleepActivity::onEnter() {
   }
 
   if (!sleepPopupShown) showSleepPopup();
+  // Measure VCOM under the sleep popup before the sleep screen replaces it:
+  // the measurement lightens dark areas of whatever is shown. Only on USB
+  // power, since it adds ~9 s to sleep. Quick Resume returned early above.
+  if (gpio.isUsbConnected()) display.refreshVcom();
   if (APP_STATE.lastSleepFromReader) renderer.setOrientation(GfxRenderer::Orientation::Portrait);
 
   switch (sleepScreen) {

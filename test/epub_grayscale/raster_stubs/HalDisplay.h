@@ -20,6 +20,16 @@ class HalDisplay {
   bool alwaysCombined = false;
   bool fullTone = false;
   void setOverlayFullTone(bool value) { fullTone = value; }
+  std::vector<uint8_t> driverDarknessCalls;
+  void setTextDarkness(uint8_t level) { driverDarknessCalls.push_back(level); }
+  struct WindowCall {
+    uint16_t x, y, w, h;
+    bool turnOff;
+  };
+  std::vector<WindowCall> windowCalls;
+  void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOff) {
+    windowCalls.push_back({x, y, w, h, turnOff});
+  }
   std::vector<bool> refreshHints;
   void setReaderRefresh(bool reading) { readerRefresh = reading; }
   struct RetainedOverlay {

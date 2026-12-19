@@ -2,6 +2,7 @@
 
 #include <BoardConfig.h>
 #include <GfxRenderer.h>
+#include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -1526,6 +1527,40 @@ void SettingsActivity::toggleCurrentSetting() {
         });
         break;
       }
+#if FREEINK_DEVICE_EEGO_A4
+      case SettingAction::CalibrateDisplay: {
+        auto confirm = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_EEGO_A4_CALIBRATE_DISPLAY),
+                                                               tr(STR_EEGO_A4_CALIBRATE_DISPLAY_PROMPT));
+        if (!confirm) {
+          LOG_ERR("SET", "Failed to allocate display calibration confirmation");
+          break;
+        }
+        startActivityForResult(std::move(confirm), [this](const ActivityResult& result) {
+          if (result.isCancelled) {
+            requestUpdate();
+            return;
+          }
+          // Keep other renders off the panel until the measurement finishes.
+          RenderLock lock(*this);
+          renderer.clearScreen();
+          GUI.drawPopup(renderer, tr(STR_EEGO_A4_CALIBRATING_DISPLAY));
+          const auto median = display.calibrateVcom();
+          if (median) {
+            LOG_INF("SET", "Display calibration saved: VCOM 0x%02X", static_cast<unsigned>(median));
+          } else {
+            LOG_ERR("SET",
+                    "Display calibration failed; previous setting kept. On early failure, check panel response.");
+          }
+          const StrId doneOptions[] = {StrId::STR_OK};
+          optionPopup.show(
+              StrId::STR_EEGO_A4_CALIBRATE_DISPLAY, doneOptions, 1, 0, [this](int) { requestUpdate(); },
+              OptionPopup::Note("", median ? tr(STR_DONE) : tr(STR_ERROR_GENERAL_FAILURE)));
+          redrawPopupBackground = true;
+          requestUpdate();
+        });
+        break;
+      }
+#endif
       case SettingAction::ReleaseNotes: {
         auto notes =
             makeUniqueNoThrow<ReleaseNotesActivity>(renderer, mappedInput, ReleaseNotesActivity::Mode::FromSettings);
@@ -2067,7 +2102,9 @@ void SettingsActivity::buildSettingsScreen(UiApp::ScreenType& screen) {
 }
 
 void SettingsActivity::render(RenderLock&&) {
-  if (optionPopup.processRender(renderer, mappedInput)) return;
+  const bool drawBackground = !optionPopup.isActive() || redrawPopupBackground;
+  redrawPopupBackground = false;
+  if (!drawBackground && optionPopup.processRender(renderer, mappedInput)) return;
 
   renderer.clearScreen();
 
@@ -2084,6 +2121,8 @@ void SettingsActivity::render(RenderLock&&) {
   uiReady = false;
   renderUiApp(app, uiTarget);
   uiReady = true;
+
+  if (optionPopup.processRender(renderer, mappedInput)) return;
 
   const auto confirmLabel =
       (!isFileBrowserView() && selectedSettingIndex == 0)

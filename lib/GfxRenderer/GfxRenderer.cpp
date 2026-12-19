@@ -23,6 +23,20 @@
 
 namespace {
 
+template <typename Display>
+void displayWindowIfSupported(Display& display, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen) {
+  if constexpr (requires { display.displayWindow(x, y, w, h, turnOffScreen); }) {
+    display.displayWindow(x, y, w, h, turnOffScreen);
+  } else {
+    display.displayBuffer(HalDisplay::FAST_REFRESH, turnOffScreen);
+  }
+}
+
+template <typename Display>
+void setTextDarknessIfSupported(Display& display, uint8_t level) {
+  if constexpr (requires { display.setTextDarkness(level); }) display.setTextDarkness(level);
+}
+
 /**
  * Resolves the requested style to the best available style in the given SD card font.
  * Falls back gracefully when the font lacks the requested variant.
@@ -1772,6 +1786,95 @@ void GfxRenderer::fillRectDither(const int x, const int y, const int width, cons
   }
 }
 
+void GfxRenderer::fillRectGrayHighlight(const int x, const int y, const int width, const int height) const {
+  if (renderMode != GRAYSCALE_MSB || absoluteGrayPlanes) return;
+  if (width <= 0 || height <= 0) return;
+  if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
+
+  uint8_t* target = getWriteTarget();
+  if (!target) return;
+  if (_stripActive) {
+    if (!frameBuffer) return;
+  } else {
+    if (bwBufferChunks.empty() || !bwBufferChunks[0]) return;
+  }
+
+  const int screenW = getScreenWidth();
+  const int screenH = getScreenHeight();
+  int lx0 = std::max(0, x);
+  int ly0 = std::max(0, y);
+  int lx1 = std::min(screenW, x + width);
+  int ly1 = std::min(screenH, y + height);
+  if (textClipActive_) {
+    lx0 = std::max(lx0, textClipLeft_);
+    ly0 = std::max(ly0, textClipTop_);
+    lx1 = std::min(lx1, textClipRight_);
+    ly1 = std::min(ly1, textClipBottom_);
+  }
+  if (lx0 >= lx1 || ly0 >= ly1) return;
+
+  int paX, paY, pbX, pbY;
+  rotateCoordinates(orientation, lx0, ly0, &paX, &paY, panelWidth, panelHeight);
+  rotateCoordinates(orientation, lx1 - 1, ly1 - 1, &pbX, &pbY, panelWidth, panelHeight);
+
+  const int phyX0 = std::min(paX, pbX);
+  const int phyX1 = std::max(paX, pbX);
+  int phyY0 = std::min(paY, pbY);
+  int phyY1 = std::max(paY, pbY);
+
+  const int originY = getWriteOriginY();
+  const int writeRows = getWriteRows();
+  phyY0 = std::max({0, phyY0, originY});
+  phyY1 = std::min({static_cast<int>(panelHeight) - 1, phyY1, originY + writeRows - 1});
+  if (phyY0 > phyY1) return;
+
+  const int byteStart = phyX0 >> 3;
+  const int byteEnd = phyX1 >> 3;
+  const uint8_t headMask = static_cast<uint8_t>(0xFFu >> (phyX0 & 7));
+  const uint8_t tailMask = static_cast<uint8_t>(0xFFu << (7 - (phyX1 & 7)));
+  const size_t panelStride = static_cast<size_t>(panelWidthBytes);
+
+  if (_stripActive) {
+    for (int py = phyY0; py <= phyY1; ++py) {
+      const uint8_t* bwRow = frameBuffer + static_cast<size_t>(py) * panelStride;
+      uint8_t* dstRow = target + static_cast<size_t>(py - originY) * panelStride;
+      if (byteStart == byteEnd) {
+        const uint8_t mask = headMask & tailMask;
+        dstRow[byteStart] |= static_cast<uint8_t>(bwRow[byteStart] & mask);
+      } else {
+        dstRow[byteStart] |= static_cast<uint8_t>(bwRow[byteStart] & headMask);
+        for (int b = byteStart + 1; b < byteEnd; ++b) {
+          dstRow[b] |= bwRow[b];
+        }
+        dstRow[byteEnd] |= static_cast<uint8_t>(bwRow[byteEnd] & tailMask);
+      }
+    }
+    return;
+  }
+
+  const auto bwByteAt = [&](const size_t offset) -> uint8_t {
+    const size_t chunk = offset / BW_BUFFER_CHUNK_SIZE;
+    if (chunk < bwBufferChunks.size() && bwBufferChunks[chunk]) {
+      return bwBufferChunks[chunk][offset % BW_BUFFER_CHUNK_SIZE];
+    }
+    return 0x00u;
+  };
+  for (int py = phyY0; py <= phyY1; ++py) {
+    const size_t rowOffset = static_cast<size_t>(py) * panelStride;
+    uint8_t* dstRow = target + static_cast<size_t>(py - originY) * panelStride;
+    if (byteStart == byteEnd) {
+      const uint8_t mask = headMask & tailMask;
+      dstRow[byteStart] |= static_cast<uint8_t>(bwByteAt(rowOffset + byteStart) & mask);
+    } else {
+      dstRow[byteStart] |= static_cast<uint8_t>(bwByteAt(rowOffset + byteStart) & headMask);
+      for (int b = byteStart + 1; b < byteEnd; ++b) {
+        dstRow[b] |= bwByteAt(rowOffset + b);
+      }
+      dstRow[byteEnd] |= static_cast<uint8_t>(bwByteAt(rowOffset + byteEnd) & tailMask);
+    }
+  }
+}
+
 template <Color C>
 void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const int height) const {
   if constexpr (C == Color::Clear) return;
@@ -2636,6 +2739,23 @@ void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode, const
   language_benchmark::DisplayScope timing;
 #endif
   display.displayBuffer(refreshMode, fadingFix || turnOffScreen);
+}
+
+void GfxRenderer::displayWindow(const int x, const int y, const int width, const int height) const {
+#if defined(CROSSINK_LANGUAGE_BENCHMARK)
+  language_benchmark::DisplayScope timing;
+#endif
+  if (width <= 0 || height <= 0) return;
+  const AlignedMemRect mem = screenRectToAlignedMemRect(orientation, x, y, width, height, panelWidth, panelHeight);
+  if (mem.valid) {
+    displayWindowIfSupported(display, mem.x, mem.y, mem.w, mem.h, fadingFix);
+  }
+}
+
+void GfxRenderer::applyDriverTextDarkness() const {
+  if (driverTextDarkness_ == appliedDriverTextDarkness_) return;
+  appliedDriverTextDarkness_ = driverTextDarkness_;
+  setTextDarknessIfSupported(display, driverTextDarkness_);
 }
 
 size_t GfxRenderer::readFramebufferRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t* dst,

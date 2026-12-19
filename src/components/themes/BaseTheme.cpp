@@ -103,8 +103,10 @@ void BaseTheme::drawBatteryLeft(const GfxRenderer& renderer, Rect rect, const ui
   }
 
   const Rect iconRect{rect.x, y, rect.width, rect.height};
-  drawBatteryOutline(renderer, rect.x, y, rect.width, rect.height, foregroundBlack);
-  fillBatteryIcon(renderer, iconRect, percentage, foregroundBlack);
+  if (renderer.getRenderMode() == GfxRenderer::BW || renderer.grayPlanesAreAbsolute()) {
+    drawBatteryOutline(renderer, rect.x, y, rect.width, rect.height, foregroundBlack);
+    fillBatteryIcon(renderer, iconRect, percentage, foregroundBlack);
+  }
 }
 
 void BaseTheme::drawBatteryRight(const GfxRenderer& renderer, Rect rect, const uint16_t percentage,
@@ -121,8 +123,10 @@ void BaseTheme::drawBatteryRight(const GfxRenderer& renderer, Rect rect, const u
   }
 
   const Rect iconRect{rect.x, y, rect.width, rect.height};
-  drawBatteryOutline(renderer, rect.x, y, rect.width, rect.height, foregroundBlack);
-  fillBatteryIcon(renderer, iconRect, percentage, foregroundBlack);
+  if (renderer.getRenderMode() == GfxRenderer::BW || renderer.grayPlanesAreAbsolute()) {
+    drawBatteryOutline(renderer, rect.x, y, rect.width, rect.height, foregroundBlack);
+    fillBatteryIcon(renderer, iconRect, percentage, foregroundBlack);
+  }
 }
 
 Rect BaseTheme::buttonMenuTouchTarget(const Rect rowRect, const Rect menuRect, const bool isLastItem,
@@ -880,11 +884,12 @@ void BaseTheme::drawReaderStatusBar(const GfxRenderer& renderer, const ReaderSta
       edgeY + (top ? progressSpace : 0) +
       (hasText ? (top ? ReaderStatusBarConfig::TOP_TEXT_INSET : (textHeight - renderer.getLineHeight(fontId)) / 2) : 0);
 
+  const bool drawShapes = renderer.getRenderMode() == GfxRenderer::BW || renderer.grayPlanesAreAbsolute();
   const float chapterProgress =
       content.chapterProgress >= 0
           ? content.chapterProgress
           : (content.chapterPageCount > 0 ? 100.0f * content.chapterPage / content.chapterPageCount : 0.0f);
-  if (progressHeight > 0 && content.showProgress) {
+  if (drawShapes && progressHeight > 0 && content.showProgress) {
     const float percent =
         config.progressBar == CrossPointSettings::BOOK_PROGRESS ? content.bookProgress : chapterProgress;
     const int bookmarkOffset = !top && !hasText && content.bookmarked
@@ -899,14 +904,16 @@ void BaseTheme::drawReaderStatusBar(const GfxRenderer& renderer, const ReaderSta
   if (!top && content.bookmarked) {
     constexpr int bookmarkWidth = ReaderStatusBarConfig::BOOKMARK_WIDTH;
     constexpr int bookmarkHeight = ReaderStatusBarConfig::BOOKMARK_HEIGHT;
-    const int bookmarkY = hasText ? textY + (metrics.batteryHeight - bookmarkHeight) / 2 + 5 +
-                                        (renderer.getLineHeight(fontId) - renderer.getLineHeight(SMALL_FONT_ID)) / 2
-                                  : edgeY;
-    const int bookmarkX = marginLeft + metrics.statusBarHorizontalMargin + 1;
-    renderer.fillRect(bookmarkX, bookmarkY, bookmarkWidth, bookmarkHeight, foregroundBlack);
-    const int notchX[3] = {bookmarkX, bookmarkX + bookmarkWidth, bookmarkX + bookmarkWidth / 2};
-    const int notchY[3] = {bookmarkY + bookmarkHeight, bookmarkY + bookmarkHeight, bookmarkY + bookmarkHeight - 5};
-    renderer.fillPolygon(notchX, notchY, 3, content.darkMode);
+    if (drawShapes) {
+      const int bookmarkY = hasText ? textY + (metrics.batteryHeight - bookmarkHeight) / 2 + 5 +
+                                          (renderer.getLineHeight(fontId) - renderer.getLineHeight(SMALL_FONT_ID)) / 2
+                                    : edgeY;
+      const int bookmarkX = marginLeft + metrics.statusBarHorizontalMargin + 1;
+      renderer.fillRect(bookmarkX, bookmarkY, bookmarkWidth, bookmarkHeight, foregroundBlack);
+      const int notchX[3] = {bookmarkX, bookmarkX + bookmarkWidth, bookmarkX + bookmarkWidth / 2};
+      const int notchY[3] = {bookmarkY + bookmarkHeight, bookmarkY + bookmarkHeight, bookmarkY + bookmarkHeight - 5};
+      renderer.fillPolygon(notchX, notchY, 3, content.darkMode);
+    }
     bookmarkReserve = bookmarkWidth + 4;
   }
   if (!hasText) return;

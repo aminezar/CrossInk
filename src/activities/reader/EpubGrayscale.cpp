@@ -87,7 +87,8 @@ bool runAbsoluteImageGrayscalePass(GfxRenderer& renderer, const Page& page, cons
 bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
                            const int marginTop, const bool foregroundBlack, const bool needsTextGrayscale,
                            const bool needsImageGrayscale, uint8_t* scratch, const size_t scratchSize,
-                           const bool asyncRefreshPending, bool* imageReplayFailed) {
+                           const bool asyncRefreshPending, bool* imageReplayFailed, void (*renderOverlays)(void*),
+                           void* overlayContext) {
   if (imageReplayFailed) *imageReplayFailed = false;
   const auto failedImageReplay = [&]() {
     if (asyncRefreshPending) renderer.waitRefreshComplete();
@@ -113,6 +114,7 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
       page.renderText(renderer, fontId, marginLeft, marginTop, foregroundBlack);
     }
     const bool ok = !needsImageGrayscale || page.renderImages(renderer, fontId, marginLeft, marginTop);
+    if (ok && renderOverlays) renderOverlays(overlayContext);
     renderer.endStripTarget();
     return ok;
   };
@@ -196,6 +198,7 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
         page.renderText(renderer, fontId, marginLeft, marginTop, foregroundBlack);
       }
       const bool ok = !needsImageGrayscale || page.renderImages(renderer, fontId, marginLeft, marginTop);
+      if (ok && renderOverlays) renderOverlays(overlayContext);
       renderer.endStripTarget();
       if (!ok) return false;
       renderer.writeGrayscalePlaneStrip(lsbPlane, scratch, y, rows);

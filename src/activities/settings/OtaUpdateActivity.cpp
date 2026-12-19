@@ -1,5 +1,6 @@
 #include "OtaUpdateActivity.h"
 
+#include <BoardConfig.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <WiFi.h>
@@ -123,30 +124,39 @@ void OtaUpdateActivity::render(RenderLock&&) {
   const int pageWidth = safe.width;
   const int pageHeight = safe.height;
 
-  renderer.clearScreen();
-
-  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
-  const bool canGoBack = state == WAITING_CONFIRMATION || state == FAILED || state == NO_UPDATE;
-  if (mappedInput.hasTouchHardware()) {
-    if (canGoBack) {
-      TouchHeaderBackButton::draw(renderer, header, tr(STR_UPDATE), false);
-    } else {
-      CompactHeader::drawTitle(renderer, tr(STR_UPDATE));
-    }
-  } else {
-    GUI.drawHeader(renderer, header, tr(STR_UPDATE));
-  }
   const auto height = renderer.getLineHeight(UI_10_FONT_ID);
   const auto top = safe.y + (pageHeight - height) / 2;
-
-  float updaterProgress = 0;
+  const int barY = top + height + metrics.verticalSpacing;
+  const bool a4 = BoardConfig::isEegoA4();
+  const unsigned step = a4 ? 10 : 2;
+  const bool progressOnly = state == UPDATE_IN_PROGRESS && lastUpdaterPercentage != UNINITIALIZED_PERCENTAGE;
   if (state == UPDATE_IN_PROGRESS) {
-    updaterProgress = static_cast<float>(updater.getProcessedSize()) / static_cast<float>(updater.getTotalSize());
-    // Only update every 2% at the most
-    if (static_cast<int>(updaterProgress * 50) == lastUpdaterPercentage / 2) {
+    const auto total = updater.getTotalSize();
+    const auto processed = updater.getProcessedSize();
+    const unsigned int percent =
+        total ? static_cast<unsigned int>((static_cast<uint64_t>(processed) * 100) / total) : 0;
+    if (progressOnly && percent / step == lastUpdaterPercentage / step) {
       return;
     }
-    lastUpdaterPercentage = static_cast<int>(updaterProgress * 100);
+    lastUpdaterPercentage = percent;
+  }
+
+  if (progressOnly) {
+    renderer.fillRect(safe.x, barY, pageWidth, safe.y + pageHeight - barY, false);
+  } else {
+    renderer.clearScreen();
+
+    const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+    const bool canGoBack = state == WAITING_CONFIRMATION || state == FAILED || state == NO_UPDATE;
+    if (mappedInput.hasTouchHardware()) {
+      if (canGoBack) {
+        TouchHeaderBackButton::draw(renderer, header, tr(STR_UPDATE), false);
+      } else {
+        CompactHeader::drawTitle(renderer, tr(STR_UPDATE));
+      }
+    } else {
+      GUI.drawHeader(renderer, header, tr(STR_UPDATE));
+    }
   }
 
   if (state == CHECKING_FOR_UPDATE) {
@@ -168,13 +178,13 @@ void OtaUpdateActivity::render(RenderLock&&) {
     const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_UPDATE), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (state == UPDATE_IN_PROGRESS) {
-    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATING));
+    if (!progressOnly) UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATING));
 
-    int y = top + height + metrics.verticalSpacing;
+    int y = barY;
     GUI.drawProgressBar(renderer,
                         Rect{safe.x + metrics.contentSidePadding, y, pageWidth - metrics.contentSidePadding * 2,
                              metrics.progressBarHeight},
-                        static_cast<int>(updaterProgress * 100), 100);
+                        static_cast<int>(lastUpdaterPercentage), 100);
 
     y += metrics.progressBarHeight + metrics.verticalSpacing;
     // BaseTheme::drawProgressBar draws the percentage. This line shows the
@@ -183,6 +193,10 @@ void OtaUpdateActivity::render(RenderLock&&) {
     UITheme::drawCenteredText(
         renderer, safe, UI_10_FONT_ID, y,
         (std::to_string(updater.getProcessedSize()) + " / " + std::to_string(updater.getTotalSize())).c_str());
+    if (progressOnly) {
+      renderer.displayWindow(safe.x, barY, pageWidth, safe.y + pageHeight - barY);
+      return;
+    }
   } else if (state == NO_UPDATE) {
     UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_NO_UPDATE), true, EpdFontFamily::BOLD);
     const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
@@ -200,13 +214,19 @@ void OtaUpdateActivity::render(RenderLock&&) {
     UITheme::drawCenteredWrappedText(renderer, hintBounds, UI_10_FONT_ID, hintY, tr(STR_POWER_ON_HINT), 3);
   }
 
-  renderer.displayBuffer(screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));
+  // Clean once when the result replaces a progress bar that advanced on A4.
+  const bool clean =
+      a4 && (state == FINISHED || state == FAILED) && lastUpdaterPercentage >= step && lastUpdaterPercentage <= 100;
+  if (clean) lastUpdaterPercentage = UNINITIALIZED_PERCENTAGE;
+  renderer.displayBuffer(clean ? HalDisplay::FULL_REFRESH
+                               : screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));
 }
 
 void OtaUpdateActivity::runUpdateInstall() {
   {
     RenderLock lock(*this);
     failureMessage = StrId::STR_UPDATE_FAILED;
+    lastUpdaterPercentage = UNINITIALIZED_PERCENTAGE;
     state = UPDATE_IN_PROGRESS;
   }
   if (requestUpdateAndWait() != RequestUpdateResult::Rendered) {

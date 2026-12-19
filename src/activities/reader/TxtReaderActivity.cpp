@@ -1,6 +1,9 @@
 #include "TxtReaderActivity.h"
 
 #include <BidiUtils.h>
+#ifndef SIMULATOR
+#include <BoardConfig.h>
+#endif
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalPowerManager.h>
@@ -850,7 +853,13 @@ void TxtReaderActivity::render(RenderLock&&) {
 }
 
 void TxtReaderActivity::renderPage() {
-  const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness);
+#ifndef SIMULATOR
+  const bool singleToneDriverDarkness =
+      BoardConfig::isEegoA4() && renderer.combinesGrayscaleBase() && !SETTINGS.twoToneTextAA;
+#else
+  constexpr bool singleToneDriverDarkness = false;
+#endif
+  const GfxRenderer::TextDarknessScope darkness(renderer, SETTINGS.textDarkness, singleToneDriverDarkness);
   const int contentWidth = viewportWidth;
 
   const ReaderRuling ruling{SETTINGS.ruledLines, cachedOrientedMarginLeft, contentWidth,
@@ -900,9 +909,13 @@ void TxtReaderActivity::renderPage() {
   renderStatusBar();
 
   const bool needsTextGrayscale = SETTINGS.textAntiAliasing && renderer.supportsTextGrayscale();
+  const auto renderGrayscalePass = [&]() {
+    renderLines();
+    renderStatusBar();
+  };
   const bool deferred = needsTextGrayscale && ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh,
                                                                                     deferredGrayscalePlanes, [&]() {
-                                                                                      renderLines();
+                                                                                      renderGrayscalePass();
                                                                                       return true;
                                                                                     });
   if (!deferred) {
@@ -915,7 +928,7 @@ void TxtReaderActivity::renderPage() {
   }
 
   if (needsTextGrayscale && !deferred) {
-    ReaderUtils::renderAntiAliased(renderer, [&renderLines]() { renderLines(); });
+    ReaderUtils::renderAntiAliased(renderer, renderGrayscalePass);
   }
   pluginEvents.rendered(totalPages > 0 ? static_cast<int>((currentPage + 1LL) * 10000 / totalPages) : 0);
   // scope destructor clears font cache via FontCacheManager

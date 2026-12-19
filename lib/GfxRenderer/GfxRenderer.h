@@ -58,6 +58,9 @@ class GfxRenderer {
   HalDisplay& display;
   RenderMode renderMode;
   uint8_t textDarkness_ = 0;
+  uint8_t driverTextDarkness_ = 0;
+  mutable uint8_t appliedDriverTextDarkness_ = 0;
+  void applyDriverTextDarkness() const;
   mutable bool absoluteGrayPlanes = false;
   Orientation orientation;
   bool fadingFix;
@@ -261,8 +264,8 @@ class GfxRenderer {
   bool supportsDeferredGrayscaleBase() const;
   bool displayGrayscaleBaseAsync(HalDisplay::RefreshMode fallback) const;
   void copyGrayscalePlanes(const uint8_t* lsb, const uint8_t* msb) const;
-  // EXPERIMENTAL: Windowed update - display only a rectangular region
-  // void displayWindow(int x, int y, int width, int height) const;
+  // Only pixels inside this screen rectangle may have changed since the last display.
+  void displayWindow(int x, int y, int width, int height) const;
   void invertScreen() const;
   void invertRect(int x, int y, int width, int height) const;
   void clearScreen(uint8_t color = 0xFF) const;
@@ -313,6 +316,10 @@ class GfxRenderer {
   void maskRoundedRectOutsideCorners(int x, int y, int width, int height, int radius, Color color = Color::White) const;
   void fillRect(int x, int y, int width, int height, bool state = true) const;
   void fillRectDither(int x, int y, int width, int height, Color color) const;
+  // Sets GRAYSCALE_MSB overlay bits across the rectangle only where the B/W
+  // base pixel is white, shading paper background soft gray while preserving
+  // black text and anti-aliased glyph edges.
+  void fillRectGrayHighlight(int x, int y, int width, int height) const;
   void fillRoundedRect(int x, int y, int width, int height, int cornerRadius, Color color) const;
   void fillRoundedRect(int x, int y, int width, int height, int cornerRadius, bool roundTopLeft, bool roundTopRight,
                        bool roundBottomLeft, bool roundBottomRight, Color color) const;
@@ -473,21 +480,39 @@ class GfxRenderer {
   bool displayDirectGrayscaleBase(HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
   RenderMode getRenderMode() const { return renderMode; }
   uint8_t getTextDarkness() const { return textDarkness_; }
+  uint8_t getDriverTextDarkness() const { return driverTextDarkness_; }
 
   // Scope reader-only drawing, including all grayscale replays. Restores on
   // every return path so menus and other activities keep their normal text.
+  // When singleToneDriver is true (EEGO A4 single-gray Gray3), keep software
+  // ink=1 -> 1 so AA edges are not blacked out and forward the darkness level
+  // to the panel driver's Gray3 LUT instead.
   class TextDarknessScope {
    public:
-    TextDarknessScope(GfxRenderer& renderer, uint8_t level) : renderer_(renderer), previous_(renderer.textDarkness_) {
-      renderer_.textDarkness_ = level <= 2 ? level : 0;
+    TextDarknessScope(GfxRenderer& renderer, uint8_t level, bool singleToneDriver = false)
+        : renderer_(renderer), previous_(renderer.textDarkness_), previousDriver_(renderer.driverTextDarkness_) {
+      const uint8_t clamped = level <= 2 ? level : 0;
+      if (singleToneDriver) {
+        renderer_.textDarkness_ = 0;
+        renderer_.driverTextDarkness_ = clamped;
+      } else {
+        renderer_.textDarkness_ = clamped;
+        renderer_.driverTextDarkness_ = 0;
+      }
+      renderer_.applyDriverTextDarkness();
     }
-    ~TextDarknessScope() { renderer_.textDarkness_ = previous_; }
+    ~TextDarknessScope() {
+      renderer_.textDarkness_ = previous_;
+      renderer_.driverTextDarkness_ = previousDriver_;
+      renderer_.applyDriverTextDarkness();
+    }
     TextDarknessScope(const TextDarknessScope&) = delete;
     TextDarknessScope& operator=(const TextDarknessScope&) = delete;
 
    private:
     GfxRenderer& renderer_;
     uint8_t previous_;
+    uint8_t previousDriver_;
   };
   // Grayscale preconditioning settle pass (no-op on X4). The rect overload
   // takes the gray region in LOGICAL screen coordinates and rotates it to the
